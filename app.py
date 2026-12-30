@@ -482,6 +482,9 @@ class App:
         self.sweep_formation_button.pack(side='left',padx=(0,10))
         self.sweep_button=ttk.Button(sweep_actions,text='自动扫荡（首场布阵，后续直接续战）',command=self.run_sweep)
         self.sweep_button.pack(side='left',fill='x',expand=True)
+        self.raptor_button=ttk.Button(self.root,text='自动刷速龙巢（三只红大脚，沿用当前阵容）',
+                                     command=self.run_raptor)
+        self.raptor_button.pack(fill='x',padx=26,pady=(0,10))
         attrition_actions=tk.Frame(self.root,bg='#161d28')
         attrition_actions.pack(fill='x',padx=26,pady=(0,10))
         self.attrition_button=ttk.Button(attrition_actions,text='自动消耗战（1 / 3 / 5 胆小鬼）',command=self.run_attrition)
@@ -539,6 +542,20 @@ class App:
                 self.messages.put(f"消耗战完成：{len(report['battles'])} 轮，开局重开 {rerolls} 次。\n下一场已开战，自动操作已停止。")
             except Exception as exc:
                 self.messages.put('自动消耗战已停止：'+str(exc))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def run_raptor(self):
+        control.reset()
+        for button in self.action_buttons(): button.configure(state='disabled')
+        self.stop_button.configure(state='normal')
+        self.set_status('速龙巢连续刷取，三只红大脚只用三技能。Esc 停止。')
+        self.root.iconify()
+        def worker():
+            try:
+                from raptor import run_loop
+                run_loop(progress=lambda text:self.messages.put(('progress',text)))
+            except Exception as exc:
+                self.messages.put('刷速龙巢已停止：'+str(exc))
         threading.Thread(target=worker,daemon=True).start()
 
     def run_sweep(self):
@@ -639,7 +656,8 @@ class App:
 
     def action_buttons(self):
         return (self.scan,self.enter,self.formation_button,self.deploy_button,self.combat_button,
-                self.settlement_button,self.auto_button,self.pvp_button,self.sweep_button,self.sweep_formation_button,self.attrition_button,self.attrition_count)
+                self.settlement_button,self.auto_button,self.pvp_button,self.sweep_button,self.sweep_formation_button,
+                self.raptor_button,self.attrition_button,self.attrition_count)
 
     def run_pvp(self):
         control.reset()
