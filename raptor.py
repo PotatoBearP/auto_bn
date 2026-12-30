@@ -1,4 +1,4 @@
-"""Farm the three waves of 速龙巢 with the three already deployed red boxers."""
+"""Farm the waves of 速龙巢 with the three already deployed red boxers."""
 import argparse
 import json
 import time
@@ -83,6 +83,12 @@ def skill_state(frame, unit):
     return None
 
 
+def boss_pixels(crop):
+    # Burgundy body of 速龙霸主. Ordinary orange raptors have blue below green.
+    r, g, b = channels(crop)
+    return ((r > 64) & (r > g*1.45) & (r > b*1.08) & (b > g*1.18) & (b > 39)).sum()
+
+
 def raptors(frame):
     # Sample torsos, avoiding the tails which extend onto adjacent tiles.
     found = set()
@@ -91,7 +97,9 @@ def raptors(frame):
         r, g, b = channels(frame.crop((x-50, y-65, x+22, y-5)))
         red = (r > 85) & (r < 185) & (g < 85) & (r > 1.7*g) & (r > 2*b)
         blue = (r < 82) & (b > 58) & (b < 166) & (b > 1.45*r) & (b > 1.1*g)
-        if red.sum() > 620 or blue.sum() > 520:
+        baby = (g > 60) & (g < 156) & (g > 1.4*r) & (g > 1.02*b) & (b > 1.2*r)
+        if (red.sum() > 620 or blue.sum() > 520 or baby.sum() > 230 or
+                boss_pixels(frame.crop((x-55, y-80, x+36, y-5))) > 240):
             found.add(cell)
     return found
 
@@ -230,6 +238,13 @@ class Game:
         self.click((70, 203))
         return {'pass': True}
 
+    def start(self, point):
+        frame = self.capture()
+        if not deployment(frame) or not all(body(frame, unit)[0] for unit in UNITS):
+            raise RuntimeError('请核对速龙巢原阵容中的三只红色拳击手。')
+        self.click(point)
+        self.wait(lambda im: not deployment(im), '开战按钮未消失。')
+
     def phase(self, after_move=False):
         if after_move:
             self.wait(lambda im: not our_turn(im), '出手后未确认回合切换，停止重复点击。')
@@ -277,30 +292,38 @@ def repeat_on(frame, point):
     return ((g > 85) & (g > r*1.5) & (g > b*1.5)).sum() > 420
 
 
-def run_loop(progress=print, max_battles=None):
+def run_loop(progress=print, max_battles=None, boss_only=False):
     if max_battles is not None and max_battles < 1:
         raise ValueError('场数必须为正整数。')
     game = Game()
     report = {'completed': 0, 'actions': [], 'status': 'running'}
 
+    output = COMBAT / ('raptor-boss-result.json' if boss_only else 'raptor-result.json')
+    if boss_only:
+        from raptor_boss import find_boss
+        report['rerolls'] = 0
+
     def save():
-        (COMBAT/'raptor-result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+        output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
 
     try:
         initial = game.capture()
+        if boss_only and not deployment(initial):
+            raise RuntimeError('只刷霸主需要从速龙巢布阵页启动，才能预览末波。')
         if not (deployment(initial) or our_turn(initial) or dialog(initial)[0]):
             raise RuntimeError('请在速龙巢布阵页或我方回合启动。')
         first, previous = 0, None
         stage, point = game.phase()
         while True:
             if stage == 'start':
-                frame = game.capture()
-                if not deployment(frame) or not all(body(frame, unit)[0] for unit in UNITS):
-                    raise RuntimeError('请核对速龙巢原阵容中的三只红色拳击手。')
-                progress('速龙巢沿用原阵容，开战。')
-                game.click(point)
-                game.wait(lambda im: not deployment(im), '开战按钮未消失。')
+                if boss_only:
+                    find_boss(game, progress, report, save)
+                else:
+                    progress('速龙巢沿用原阵容，开战。')
+                    game.start(point)
                 stage, point = game.phase()
+                if stage != 'turn':
+                    raise RuntimeError('开战后未确认我方回合。')
                 first, previous = 0, None
             elif stage == 'turn':
                 if len(report['actions']) >= 100:
@@ -331,6 +354,8 @@ def run_loop(progress=print, max_battles=None):
                 stage, point = game.phase()
                 if old_stage == 'loot' and stage == 'xp':
                     continue
+                if boss_only and stage != 'start':
+                    raise RuntimeError('未返回布阵页，无法检查下一场霸主。')
                 if stage not in ('start', 'turn'):
                     raise RuntimeError('未确认下一场速龙巢。')
                 report['completed'] += 1
@@ -358,6 +383,7 @@ if __name__ == '__main__':
     sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser()
     parser.add_argument('--battles', type=int)
+    parser.add_argument('--boss-only', action='store_true')
     args = parser.parse_args()
     control.reset()
-    run_loop(lambda message: print(message, flush=True), args.battles)
+    run_loop(lambda message: print(message, flush=True), args.battles, args.boss_only)

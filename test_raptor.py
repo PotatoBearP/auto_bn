@@ -82,6 +82,7 @@ class RaptorTests(unittest.TestCase):
 
     def test_two_wins_restart_once_then_stop_in_formation(self):
         game = Mock()
+        game.start.side_effect = game.click
         start = 'start', (1257, 499)
         loot = 'loot', (862, 517)
         xp = 'xp', (822, 617)

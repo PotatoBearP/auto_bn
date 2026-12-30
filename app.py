@@ -444,7 +444,7 @@ class App:
         style.configure('Action.TButton', font=('Microsoft YaHei UI', 11), padding=12)
         tk.Label(self.root, text='自动战斗工具', font=('Microsoft YaHei UI', 23, 'bold'),
                  fg='#edf4ff', bg='#161d28').pack(anchor='w', padx=26, pady=(25, 10))
-        tk.Label(self.root, text='遭遇战 / PVP / 扫荡 / 消耗战，游戏中按 Esc 停止。',
+        tk.Label(self.root, text='遭遇战 / PVP / 扫荡 / 速龙巢 / 消耗战，游戏中按 Esc 停止。',
                  font=('Microsoft YaHei UI', 11), fg='#aebdd0', bg='#161d28').pack(anchor='w', padx=26)
         actions = tk.Frame(self.root, bg='#161d28')
         actions.pack(fill='x', padx=26, pady=25)
@@ -482,9 +482,14 @@ class App:
         self.sweep_formation_button.pack(side='left',padx=(0,10))
         self.sweep_button=ttk.Button(sweep_actions,text='自动扫荡（首场布阵，后续直接续战）',command=self.run_sweep)
         self.sweep_button.pack(side='left',fill='x',expand=True)
-        self.raptor_button=ttk.Button(self.root,text='自动刷速龙巢（三只红大脚，沿用当前阵容）',
+        raptor_actions=tk.Frame(self.root,bg='#161d28')
+        raptor_actions.pack(fill='x',padx=26,pady=(0,10))
+        self.raptor_button=ttk.Button(raptor_actions,text='自动刷速龙巢（三只红大脚）',
                                      command=self.run_raptor)
-        self.raptor_button.pack(fill='x',padx=26,pady=(0,10))
+        self.raptor_button.pack(side='left',fill='x',expand=True,padx=(0,8))
+        self.boss_button=ttk.Button(raptor_actions,text='只刷速龙霸主（无霸主自动撤退）',
+                                   command=lambda:self.run_raptor(boss_only=True))
+        self.boss_button.pack(side='left',fill='x',expand=True)
         attrition_actions=tk.Frame(self.root,bg='#161d28')
         attrition_actions.pack(fill='x',padx=26,pady=(0,10))
         self.attrition_button=ttk.Button(attrition_actions,text='自动消耗战（1 / 3 / 5 胆小鬼）',command=self.run_attrition)
@@ -544,18 +549,21 @@ class App:
                 self.messages.put('自动消耗战已停止：'+str(exc))
         threading.Thread(target=worker,daemon=True).start()
 
-    def run_raptor(self):
+    def run_raptor(self,boss_only=False):
         control.reset()
         for button in self.action_buttons(): button.configure(state='disabled')
         self.stop_button.configure(state='normal')
-        self.set_status('速龙巢连续刷取，三只红大脚只用三技能。Esc 停止。')
+        label='只刷速龙霸主' if boss_only else '刷速龙巢'
+        self.set_status('正在检查末波，无霸主将自动撤退重开。Esc 停止。' if boss_only else
+                        '速龙巢连续刷取，三只红大脚只用三技能。Esc 停止。')
         self.root.iconify()
         def worker():
             try:
                 from raptor import run_loop
-                run_loop(progress=lambda text:self.messages.put(('progress',text)))
+                report=run_loop(progress=lambda text:self.messages.put(('progress',text)),boss_only=boss_only)
+                self.messages.put(f"{label}已完成 {report['completed']} 场。")
             except Exception as exc:
-                self.messages.put('刷速龙巢已停止：'+str(exc))
+                self.messages.put(label+'已停止：'+str(exc))
         threading.Thread(target=worker,daemon=True).start()
 
     def run_sweep(self):
@@ -657,7 +665,7 @@ class App:
     def action_buttons(self):
         return (self.scan,self.enter,self.formation_button,self.deploy_button,self.combat_button,
                 self.settlement_button,self.auto_button,self.pvp_button,self.sweep_button,self.sweep_formation_button,
-                self.raptor_button,self.attrition_button,self.attrition_count)
+                self.raptor_button,self.boss_button,self.attrition_button,self.attrition_count)
 
     def run_pvp(self):
         control.reset()
