@@ -13,6 +13,7 @@ import mouse_backend as mouse
 from battle_rules import CELLS, position
 from paths import COMBAT, TEMPLATES
 from unit_ai import get
+from raptor_display import Viewport, board_crop, board_point, board_scale, physical_pixels
 
 BOXER = get('elite_boxer')
 CROSS = BOXER.skill_models[3]
@@ -30,16 +31,25 @@ def reference(name):
 
 def matches(frame, name, x, y, limit=14):
     ref = reference('raptor-' + name)
-    crop = frame.crop((x, y, x + ref.width, y + ref.height)).convert('RGB')
-    return sum(ImageStat.Stat(ImageChops.difference(crop, ref)).mean) / 3 < limit
+    # Rounding of text and icon edges varies slightly at each render scale.
+    for dx, dy in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1),
+                   (-1, -1), (1, 1), (-1, 1), (1, -1)):
+        crop = frame.crop((x+dx, y+dy, x+dx+ref.width, y+dy+ref.height))
+        if sum(ImageStat.Stat(ImageChops.difference(crop, ref)).mean) < 3*limit:
+            return True
+    return False
 
 
 def nest(frame):
-    return matches(frame, 'nest', frame.width - 128, 14)
+    return matches(frame, 'nest', frame.width - 128, 14, 18)
 
 
 def deployment(frame):
-    return nest(frame) and matches(frame, 'start', frame.width - 123, 483, 24)
+    return nest(frame) and matches(frame, 'start', frame.width - 123, frame.height - 287, 24)
+
+
+def start_point(frame):
+    return frame.width-84, frame.height-271
 
 
 def our_turn(frame):
@@ -50,20 +60,12 @@ def our_turn(frame):
     return (np.asarray(frame.crop((14, 179, 125, 227))).max(axis=2) < 48).sum() > 500
 
 
-def board_point(frame, point):
-    # World scales with the width. HUD elements stay pinned to the edges.
-    x, y = point
-    scale = frame.width / 1366
-    return round(x * scale), round(frame.height / 2 + (y - 384) * scale)
-
-
 def channels(im):
     return np.asarray(im, dtype=np.int16).transpose(2, 0, 1)
 
 
 def body(frame, unit):
-    x, y = board_point(frame, unit)
-    r, g, b = channels(frame.crop((x-50, y-110, x+59, y-36)))
+    r, g, b = channels(board_crop(frame, unit, (-50, -110, 59, -36)))
     red = (r > 70) & (r < 175) & (g < 76) & (b < 85) & (r > 1.6*g) & (r > 1.5*b)
     # Use the top edge only. The next boxer's feet can overlap this tile.
     blue = (r < 70) & (g > 85) & (b > 180) & (b > 1.25*g)
@@ -73,7 +75,7 @@ def body(frame, unit):
 def skill_state(frame, unit):
     if not our_turn(frame) or body(frame, unit) != (True, True):
         return None
-    if not matches(frame, 'name', 28, frame.height - 82, 16):
+    if not matches(frame, 'name', 28, frame.height - 82, 23):
         return None
     aligned = frame.crop((0, frame.height-768, 550, frame.height))
     if BOXER.cooldown(aligned, 3)['blocked']:
@@ -93,13 +95,12 @@ def raptors(frame):
     # Sample torsos, avoiding the tails which extend onto adjacent tiles.
     found = set()
     for cell in CELLS:
-        x, y = board_point(frame, position(cell))
-        r, g, b = channels(frame.crop((x-50, y-65, x+22, y-5)))
+        r, g, b = channels(board_crop(frame, position(cell), (-50, -65, 22, -5)))
         red = (r > 85) & (r < 185) & (g < 85) & (r > 1.7*g) & (r > 2*b)
         blue = (r < 82) & (b > 58) & (b < 166) & (b > 1.45*r) & (b > 1.1*g)
         baby = (g > 60) & (g < 156) & (g > 1.4*r) & (g > 1.02*b) & (b > 1.2*r)
         if (red.sum() > 620 or blue.sum() > 520 or baby.sum() > 230 or
-                boss_pixels(frame.crop((x-55, y-80, x+36, y-5))) > 240):
+                boss_pixels(board_crop(frame, position(cell), (-55, -80, 36, -5))) > 240):
             found.add(cell)
     return found
 
@@ -130,8 +131,7 @@ def ring(frame):
     iy = dy + np.repeat(offsets, len(offsets), axis=0)
     ix = dx + np.tile(offsets, (len(offsets), 1))
     for cell in CELLS:
-        x, y = board_point(frame, position(cell))
-        mask = ring_mask(frame.crop((x-64, y-36, x+64, y+36)))
+        mask = ring_mask(board_crop(frame, position(cell), (-64, -36, 64, 36)))
         if mask[iy+36, ix+64].mean(axis=1).max() >= .53:
             return cell
     return None
@@ -150,9 +150,7 @@ class Game:
             app.user32.ShowWindow(self.hwnd, 9)
         app.focus_game(self.hwnd)
         self.box = app.bounds(self.hwnd)
-        left, top, right, bottom = self.box
-        if not (1338 <= right-left <= 1368 and 766 <= bottom-top <= 772):
-            raise RuntimeError('速龙巢需要约 1341×770 或 1366×768 的游戏客户区。')
+        self.viewport = Viewport(self.box)
 
     def check(self):
         control.check()
@@ -163,19 +161,22 @@ class Game:
         self.check()
         frame = ImageGrab.grab(bbox=self.box, all_screens=True)
         self.check()
-        return frame
+        return self.viewport.normalize(frame)
 
     def absolute(self, point):
-        return self.box[0] + point[0], self.box[1] + point[1]
+        return self.viewport.absolute(point)
+
+    def verify_cursor(self, dest):
+        self.check()
+        if max(abs(a-b) for a, b in zip(app.cursor_position(), dest)) > 2:
+            raise RuntimeError('鼠标偏离目标，请检查游戏窗口是否完整可见。')
 
     def click(self, point):
         self.check()
         dest = self.absolute(point)
         mouse.move(*dest)
         time.sleep(.075)
-        self.check()
-        if max(abs(a-b) for a, b in zip(app.cursor_position(), dest)) > 2:
-            raise RuntimeError('鼠标偏离目标，已停止。')
+        self.verify_cursor(dest)
         mouse.down()
         try:
             time.sleep(.09)
@@ -199,7 +200,7 @@ class Game:
             raise RuntimeError('未确认我方回合或红色拳击手位置。')
         if not skill_state(frame, unit):
             x, y = board_point(frame, unit)
-            self.click((x, y-27))
+            self.click((x, y-round(27*board_scale(frame))))
         return self.wait(lambda im: skill_state(im, unit), '未确认选中红色拳击手或第三格技能。')
 
     def aim(self, unit, target):
@@ -215,7 +216,9 @@ class Game:
         point = board_point(frame, position(target))
         if origin != target:
             source = board_point(frame, position(origin))
-            mouse.drag(self.absolute(source), self.absolute(point), self.check)
+            dest = self.absolute(point)
+            mouse.drag(self.absolute(source), dest, self.check)
+            self.verify_cursor(dest)
             time.sleep(.18)
         self.wait(lambda im: active(im) and ring(im) == target, '三技能未到达指定交叉格。')
         self.click(point)
@@ -253,7 +256,7 @@ class Game:
         while time.monotonic() < deadline:
             frame = self.capture()
             if deployment(frame):
-                current = 'start', (frame.width-84, 499)
+                current = 'start', start_point(frame)
             elif our_turn(frame):
                 current = 'turn', None
             else:
@@ -265,33 +268,66 @@ class Game:
         raise RuntimeError('未确认速龙巢开战、我方回合或结算界面。')
 
 
-def dialog(frame):
-    if not matches(frame, 'dim', frame.width-128, 14, 12):
+def panel_scale(frame):
+    return min(1., frame.height / 754)
+
+
+def panel_point(frame, point):
+    scale = panel_scale(frame)
+    return (round(frame.width/2 + (point[0]-670.5)*scale),
+            round(frame.height/2 + (point[1]-385)*scale))
+
+
+def panel_image(frame):
+    scale = panel_scale(frame)
+    x, y = frame.width/2, frame.height/2
+    crop = frame.crop((round(x-670.5*scale), round(y-385*scale),
+                       round(x+670.5*scale), round(y+385*scale)))
+    return crop if crop.size == (1341, 770) else crop.resize((1341, 770))
+
+
+def panel_stage(frame):
+    if not matches(frame, 'dim', frame.width-128, 14, 17):
         return None, None
-    dx = (frame.width-1341)//2
-    dy = (frame.height-770)//2
-    # Extra rows of rewards move the heading up and the button down.
-    for stage, tx, ty, bx, by in (('loot', 616, 218, 797, 498),
-                                  ('xp', 615, 116, 715, 596)):
-        for delta in (0, 1, -1, 2, -2):
-            x = tx + dx + delta
-            for offset in (0, -1, 1, -40, -39, -38, -41, -80, -79, -78, -81):
-                if not matches(frame, stage+'-title', x, ty+dy+offset, 13):
-                    continue
-                button = reference('raptor-'+stage+'-ok')
-                for shift in (0, -1, 1, -2, 2):
-                    left, top = bx+dx+delta, by+dy-offset+shift
-                    if matches(frame, stage+'-ok', left, top, 17):
-                        return stage, (left+button.width//2, top+button.height//2)
+    im = panel_image(frame)
+    if matches(im, 'xp-title', 615, 116, 17) and matches(im, 'xp-ok', 715, 596, 21):
+        return 'xp', panel_point(frame, (822, 617))
+    # The win/defeat headings differ by only one glyph, so compare both
+    # against the same unscaled sample before accepting the confirm button.
+    for shift in (0, -40, -80):
+        title = im.crop((613, 215+shift, 703, 252+shift))
+        crops = np.lib.stride_tricks.sliding_window_view(
+            np.asarray(title, dtype=np.int16), (27, 84), axis=(0,1)).transpose(0,1,3,4,2)
+        def distance(kind):
+            ref = np.asarray(reference('raptor-'+kind+'-title'))
+            return np.abs(crops-ref).mean(axis=(2,3,4)).min()
+        win, loss = distance('loot'), distance('loss')
+        if min(win, loss) > 16 or abs(win-loss) < 1.2:
+            continue
+        stage = 'loot' if win < loss else 'loss'
+        top = (498 if stage == 'loot' else 496) - shift
+        if any(matches(im, 'loot-ok', 797, top+dy, 19) for dy in (0, -2, 2, -4, 4)):
+            return stage, panel_point(frame, (862, top+19))
     return None, None
 
 
+def dialog(frame):
+    stage, point = panel_stage(frame)
+    return (None, None) if stage == 'loss' else (stage, point)
+
+
+def repeat_point(frame, point):
+    return point[0]-round(106*panel_scale(frame)), point[1]
+
+
 def repeat_on(frame, point):
-    x, y = point
-    r, g, b = channels(frame.crop((x-123, y-11, x-81, y+11)))
-    return ((g > 85) & (g > r*1.5) & (g > b*1.5)).sum() > 420
+    x, y = repeat_point(frame, point)
+    w, h = round(18*panel_scale(frame)), round(10*panel_scale(frame))
+    r, g, b = channels(frame.crop((x-w, y-h, x+w, y+h)))
+    return ((g > 85) & (g > r*1.5) & (g > b*1.5)).mean() > .5
 
 
+@physical_pixels()
 def run_loop(progress=print, max_battles=None, boss_only=False):
     if max_battles is not None and max_battles < 1:
         raise ValueError('场数必须为正整数。')
@@ -344,7 +380,7 @@ def run_loop(progress=print, max_battles=None, boss_only=False):
                 if dialog(frame) != (stage, point):
                     raise RuntimeError('结算弹窗发生变化。')
                 if stage == 'loot' and not repeat_on(frame, point):
-                    game.click((point[0]-110, point[1]))
+                    game.click(repeat_point(frame, point))
                     game.wait(lambda im: dialog(im) == ('loot', point) and repeat_on(im, point),
                               '未确认绿色续战开关。')
                 progress('确认战利品。' if stage == 'loot' else '确认技能点数。')

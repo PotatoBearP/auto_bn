@@ -72,8 +72,10 @@ def send_mouse(flags):
 def move_cursor_input(x, y):
     left, top = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
     width, height = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
-    mi = MouseInput(dx=round((x-left)*65535/(width-1)),
-                    dy=round((y-top)*65535/(height-1)), dwFlags=0x8001|0x4000)
+    # SendInput uses 65536 bins across the whole virtual desktop. Aim at
+    # the center of a physical pixel, including displays left of the origin.
+    mi = MouseInput(dx=((x-left)*65536+32768)//width,
+                    dy=((y-top)*65536+32768)//height, dwFlags=0x8001|0x4000)
     event = Input(type=0,payload=InputPayload(mi=mi))
     if user32.SendInput(1,ctypes.byref(event),ctypes.sizeof(Input)) != 1:
         raise RuntimeError('Windows 未接受鼠标移动事件。')
@@ -436,61 +438,113 @@ class App:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title('Battle Nations · 自动战斗工具')
-        self.root.geometry('660x960')
         self.root.configure(bg='#161d28')
         self.messages = queue.Queue()
         style = ttk.Style()
         style.theme_use('clam')
-        style.configure('Action.TButton', font=('Microsoft YaHei UI', 11), padding=12)
-        tk.Label(self.root, text='自动战斗工具', font=('Microsoft YaHei UI', 23, 'bold'),
-                 fg='#edf4ff', bg='#161d28').pack(anchor='w', padx=26, pady=(25, 10))
-        tk.Label(self.root, text='遭遇战 / PVP / 扫荡 / 速龙巢 / 消耗战，游戏中按 Esc 停止。',
-                 font=('Microsoft YaHei UI', 11), fg='#aebdd0', bg='#161d28').pack(anchor='w', padx=26)
-        actions = tk.Frame(self.root, bg='#161d28')
+        font = 'Microsoft YaHei UI'
+        style.configure('Action.TButton', font=(font, 11), padding=10)
+        style.configure('Farm.TButton', font=(font, 12, 'bold'), padding=13,
+                        background='#62dec4', foreground='#112631', borderwidth=0)
+        style.map('Farm.TButton', background=[('disabled','#354355'),('pressed','#3ab99d'),
+                                               ('active','#88eed8')])
+        header = tk.Frame(self.root, bg='#161d28')
+        header.pack(fill='x', padx=24, pady=(20,12))
+        self.heading = tk.Label(header, text='速龙巢', font=(font, 21, 'bold'),
+                                fg='#edf4ff', bg='#161d28')
+        self.heading.pack(side='left')
+        self.legacy_button = ttk.Button(header, text='Legacy', command=self.toggle_legacy)
+        self.legacy_button.pack(side='right')
+        self.main = tk.Frame(self.root, bg='#161d28')
+        self.main.pack(fill='x', padx=24)
+        tk.Label(self.main, text='沿用当前阵容，三只红大脚轮流使用三技能。', font=(font, 10),
+                 fg='#b8c9d9', bg='#161d28').pack(anchor='w', pady=(0,18))
+        self.raptor_button = ttk.Button(self.main, text='自动刷速龙巢',
+                                       style='Farm.TButton', command=self.run_raptor)
+        self.raptor_button.pack(fill='x', pady=(0,10))
+        self.boss_button = ttk.Button(self.main, text='只刷速龙霸主', style='Action.TButton',
+                                      command=lambda: self.run_raptor(boss_only=True))
+        self.boss_button.pack(fill='x')
+        tk.Label(self.main, text='只刷霸主时，末波没有霸主就自动撤退重开。', font=(font, 10),
+                 fg='#b8c9d9', bg='#161d28').pack(anchor='w', pady=(8,14))
+
+        self.footer = tk.Frame(self.root, bg='#161d28')
+        self.footer.pack(side='bottom', fill='x', padx=24, pady=(0,18))
+        self.stop_button=ttk.Button(self.footer, text='停止自动化  ·  Esc',
+                                    command=self.stop_automatic, state='disabled')
+        self.stop_button.pack(fill='x', pady=(0,12))
+        self.status = tk.Text(self.footer, height=4, width=44, bg='#0e141e', fg='#c5d9ed',
+                              relief='flat', font=(font,10), padx=12, pady=10, wrap='word')
+        self.status.pack(fill='x')
+        self.set_status('请打开速龙巢布阵页。运行时请保持游戏在前台，按 Esc 停止。')
+        self.legacy = tk.Frame(self.root, bg='#161d28')
+        canvas = tk.Canvas(self.legacy, height=360, width=550, bg='#161d28', highlightthickness=0)
+        scroll = ttk.Scrollbar(self.legacy, command=canvas.yview)
+        scroll.pack(side='right',fill='y')
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        panel = tk.Frame(canvas, bg='#161d28')
+        item = canvas.create_window(0, 0, window=panel, anchor='nw')
+        panel.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(item, width=e.width))
+        self.build_legacy(panel)
+        self.root.bind('<MouseWheel>',lambda e: canvas.yview_scroll(-int(e.delta/120)*2,'units')
+                       if self.legacy.winfo_ismapped() and e.widget != self.attrition_count else None)
+        self.root.after(100, self.poll)
+
+    def toggle_legacy(self):
+        show = not self.legacy.winfo_manager()
+        if show:
+            self.main.pack_forget()
+            self.legacy.pack(fill='both', expand=True)
+        else:
+            self.legacy.pack_forget()
+            self.main.pack(fill='x', padx=24)
+        self.heading.configure(text='Legacy' if show else '速龙巢')
+        self.legacy_button.configure(text='返回速龙巢' if show else 'Legacy')
+        self.set_status('旧版功能保留在此页，部分功能仍依赖原来的窗口尺寸。' if show else
+                        '请打开速龙巢布阵页。运行时请保持游戏在前台，按 Esc 停止。')
+        self.root.geometry('')
+
+    def build_legacy(self, parent):
+        actions = tk.Frame(parent, bg='#161d28')
         actions.pack(fill='x', padx=26, pady=25)
         self.scan = ttk.Button(actions, text='只识别', style='Action.TButton', command=lambda: self.run(False))
         self.scan.pack(side='left', fill='x', expand=True, padx=(0, 12))
         self.enter = ttk.Button(actions, text='识别并进入遭遇战', style='Action.TButton', command=lambda: self.run(True))
         self.enter.pack(side='left', fill='x', expand=True)
-        self.formation_button=ttk.Button(self.root,text='自定义布阵（5 / 5 / 3）',
+        self.formation_button=ttk.Button(parent,text='自定义布阵（5 / 5 / 3）',
                                         command=self.open_formation)
         self.formation_button.pack(fill='x',padx=26,pady=(0,8))
-        self.deploy_button = ttk.Button(self.root, text='按已保存阵型布阵并开战',
+        self.deploy_button = ttk.Button(parent, text='按已保存阵型布阵并开战',
                                        style='Action.TButton', command=self.run_deployment)
         self.deploy_button.pack(fill='x', padx=26, pady=(0,16))
-        self.combat_button = ttk.Button(self.root,text='分析并攻击一次（按角色技能）',
+        self.combat_button = ttk.Button(parent,text='分析并攻击一次（按角色技能）',
                                         style='Action.TButton',command=self.run_combat)
         self.combat_button.pack(fill='x',padx=26,pady=(0,16))
-        ttk.Button(self.root,text='敌方阵容模型（5 / 5 / 3 文字视图）',
-                   command=self.open_battle_model).pack(fill='x',padx=26,pady=(0,10))
-        self.settlement_button = ttk.Button(self.root,text='确认战利品和经验，返回大地图',
+        self.model_button=ttk.Button(parent,text='敌方阵容模型（5 / 5 / 3 文字视图）',
+                   command=self.open_battle_model)
+        self.model_button.pack(fill='x',padx=26,pady=(0,10))
+        self.settlement_button = ttk.Button(parent,text='确认战利品和经验，返回大地图',
                                              style='Action.TButton',command=self.run_settlement)
         self.settlement_button.pack(fill='x',padx=26,pady=(0,16))
         self.scope_var=tk.StringVar(value='全图清理（巡查地图边界）')
-        self.scope_box=ttk.Combobox(self.root,textvariable=self.scope_var,
+        self.scope_box=ttk.Combobox(parent,textvariable=self.scope_var,
                                     values=('全图清理（巡查地图边界）','当前可见地图（不拖动）'),state='readonly')
         self.scope_box.pack(fill='x',padx=26,pady=(0,10))
-        self.auto_button=ttk.Button(self.root,text='全自动清理感染者（避开猛犸和海盗）',
+        self.auto_button=ttk.Button(parent,text='全自动清理感染者（避开猛犸和海盗）',
                                    style='Action.TButton',command=self.run_automatic)
         self.auto_button.pack(fill='x',padx=26,pady=(0,10))
-        self.pvp_button=ttk.Button(self.root,text='全自动 PVP 送分循环（哈哈笑 + 7 单位）',
+        self.pvp_button=ttk.Button(parent,text='全自动 PVP 送分循环（哈哈笑 + 7 单位）',
                                    style='Action.TButton',command=self.run_pvp)
         self.pvp_button.pack(fill='x',padx=26,pady=(0,10))
-        sweep_actions=tk.Frame(self.root,bg='#161d28')
+        sweep_actions=tk.Frame(parent,bg='#161d28')
         sweep_actions.pack(fill='x',padx=26,pady=(0,10))
         self.sweep_formation_button=ttk.Button(sweep_actions,text='设置扫荡阵容',command=self.open_sweep_formation)
         self.sweep_formation_button.pack(side='left',padx=(0,10))
         self.sweep_button=ttk.Button(sweep_actions,text='自动扫荡（首场布阵，后续直接续战）',command=self.run_sweep)
         self.sweep_button.pack(side='left',fill='x',expand=True)
-        raptor_actions=tk.Frame(self.root,bg='#161d28')
-        raptor_actions.pack(fill='x',padx=26,pady=(0,10))
-        self.raptor_button=ttk.Button(raptor_actions,text='自动刷速龙巢（三只红大脚）',
-                                     command=self.run_raptor)
-        self.raptor_button.pack(side='left',fill='x',expand=True,padx=(0,8))
-        self.boss_button=ttk.Button(raptor_actions,text='只刷速龙霸主（无霸主自动撤退）',
-                                   command=lambda:self.run_raptor(boss_only=True))
-        self.boss_button.pack(side='left',fill='x',expand=True)
-        attrition_actions=tk.Frame(self.root,bg='#161d28')
+        attrition_actions=tk.Frame(parent,bg='#161d28')
         attrition_actions.pack(fill='x',padx=26,pady=(0,10))
         self.attrition_button=ttk.Button(attrition_actions,text='自动消耗战（1 / 3 / 5 胆小鬼）',command=self.run_attrition)
         self.attrition_button.pack(side='left',fill='x',expand=True,padx=(0,8))
@@ -498,14 +552,6 @@ class App:
         self.attrition_rounds=tk.StringVar(value='5')
         self.attrition_count=ttk.Spinbox(attrition_actions,from_=0,to=999,width=5,textvariable=self.attrition_rounds)
         self.attrition_count.pack(side='left',padx=(8,0))
-        self.stop_button=ttk.Button(self.root,text='停止自动化（游戏中也可按 Esc）',
-                                   command=self.stop_automatic,state='disabled')
-        self.stop_button.pack(fill='x',padx=26,pady=(0,12))
-        self.status = tk.Text(self.root, height=8, bg='#0e141e', fg='#c5d9ed', relief='flat',
-                              font=('Microsoft YaHei UI', 10), padx=14, pady=12, wrap='word')
-        self.status.pack(fill='both', expand=True, padx=26, pady=(0, 24))
-        self.set_status('就绪。消耗战轮数默认 5，0 为持续循环。\n残血先出手，最大化命中人数，同人数优先红色高价值目标。\n两个及以上人形飞行怪在开战后重开。')
-        self.root.after(100, self.poll)
 
     def set_status(self, text):
         self.status.configure(state='normal')
@@ -665,7 +711,8 @@ class App:
     def action_buttons(self):
         return (self.scan,self.enter,self.formation_button,self.deploy_button,self.combat_button,
                 self.settlement_button,self.auto_button,self.pvp_button,self.sweep_button,self.sweep_formation_button,
-                self.raptor_button,self.boss_button,self.attrition_button,self.attrition_count)
+                self.raptor_button,self.boss_button,self.attrition_button,self.attrition_count,
+                self.legacy_button,self.model_button)
 
     def run_pvp(self):
         control.reset()

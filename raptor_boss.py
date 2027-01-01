@@ -7,7 +7,8 @@ import numpy as np
 
 import mouse_backend as mouse
 from battle_rules import CELLS, position
-from raptor import (board_point, channels, deployment, matches, our_turn,
+from raptor_display import board_crop, board_point, board_scale
+from raptor import (panel_stage, panel_point, repeat_point, start_point, channels, deployment, matches, our_turn,
                     raptors, reference, boss_pixels)
 
 
@@ -43,14 +44,13 @@ def wave(frame):
 
 
 def boss_name(frame):
-    return matches(frame, 'boss-name', frame.width-208, frame.height-200, 15)
+    return matches(frame, 'boss-name', frame.width-208, frame.height-200, 20)
 
 
 def candidate_scores(frame):
     scores = {}
     for cell in CELLS:
-        x, y = board_point(frame, position(cell))
-        scores[cell] = int(boss_pixels(frame.crop((x-55, y-80, x+36, y-5))))
+        scores[cell] = int(boss_pixels(board_crop(frame, position(cell), (-55, -80, 36, -5))))
     return scores
 
 
@@ -94,7 +94,7 @@ def preview(game, progress):
         if wave(frame) != (total, total):
             raise RuntimeError('点击候选前末波发生变化。')
         x, y = board_point(frame, position(cell))
-        game.click((x, y-28))
+        game.click((x, y-round(28*board_scale(frame))))
         time.sleep(.22)
         frame = game.capture()
         if wave(frame) == (total, total) and boss_name(frame):
@@ -103,26 +103,23 @@ def preview(game, progress):
 
 
 def loss_dialog(frame):
-    dx, dy = (frame.width-1341)//2, (frame.height-770)//2
-    return (matches(frame, 'dim', frame.width-128, 14, 12)
-            and matches(frame, 'loss-title', 616+dx, 220+dy, 12)
-            and matches(frame, 'loot-ok', 797+dx, 496+dy, 17))
+    return panel_stage(frame)[0] == 'loss'
 
 
 def surrender(game):
     from raptor import repeat_on
     # On this map selecting 撤退 immediately opens the defeat dialog.
     # The orange pass button must never be used to change lineups.
-    game.wait(lambda im: our_turn(im) and matches(im, 'flag', 18, 114, 22),
+    game.wait(lambda im: our_turn(im) and matches(im, 'flag', 18, 114, 31),
               '未确认进入速龙巢战斗或未找到白旗。')
     game.click((40, 135))
     game.wait(lambda im: our_turn(im) and matches(im, 'menu', 62, 123, 20),
               '白旗菜单未展开，未点击撤退。')
     game.click((100, 138))
     frame = game.wait(loss_dialog, '未确认撤退后的战败结算，未重复点击。', timeout=12)
-    ok = frame.width//2 + 192, frame.height//2 + 130
+    ok = panel_point(frame, (862, 515))
     if not repeat_on(frame, ok):
-        game.click((ok[0]-110, ok[1]))
+        game.click(repeat_point(frame, ok))
         game.wait(lambda im: loss_dialog(im) and repeat_on(im, ok), '未确认绿色续战开关。')
     game.click(ok)
     game.wait(deployment, '撤退后没有回到速龙巢布阵页。', timeout=25)
@@ -142,7 +139,7 @@ def find_boss(game, progress, report, save):
             raise RuntimeError('末波信息发生变化，已停止。')
         if not found and max(candidate_scores(frame).values()) >= 180:
             raise RuntimeError('开战前重新发现疑似霸主，未投降。')
-        game.start((frame.width-84, 499))
+        game.start(start_point(frame))
         if found:
             return
         surrender(game)
